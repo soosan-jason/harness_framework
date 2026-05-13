@@ -1,21 +1,86 @@
-# 프로젝트: {프로젝트명}
+# CLAUDE.md
 
-## 기술 스택
-- {프레임워크 (예: Next.js 15)}
-- {언어 (예: TypeScript strict mode)}
-- {스타일링 (예: Tailwind CSS)}
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## 아키텍처 규칙
-- CRITICAL: {절대 지켜야 할 규칙 1 (예: 모든 API 로직은 app/api/ 라우트 핸들러에서만 처리)}
-- CRITICAL: {절대 지켜야 할 규칙 2 (예: 클라이언트 컴포넌트에서 직접 외부 API를 호출하지 말 것)}
-- {일반 규칙 (예: 컴포넌트는 components/ 폴더에, 타입은 types/ 폴더에 분리)}
+## What This Is
 
-## 개발 프로세스
-- CRITICAL: 새 기능 구현 시 반드시 테스트를 먼저 작성하고, 테스트가 통과하는 구현을 작성할 것 (TDD)
-- 커밋 메시지는 conventional commits 형식을 따를 것 (feat:, fix:, docs:, refactor:)
+A harness framework for orchestrating multi-step Claude Code sessions. It breaks a project into **phases**, each containing numbered **steps**, and runs them sequentially via `scripts/execute.py` — which calls `claude -p` for each step, injects guardrails, accumulates context, and self-corrects on failure.
 
-## 명령어
-npm run dev      # 개발 서버
-npm run build    # 프로덕션 빌드
-npm run lint     # ESLint
-npm run test     # 테스트
+## Commands
+
+```bash
+# Run a phase (executes all pending steps sequentially)
+python3 scripts/execute.py <phase-dir>
+python3 scripts/execute.py <phase-dir> --push   # push branch when done
+
+# Run tests
+pytest scripts/test_execute.py
+pytest scripts/test_execute.py::TestClassName::test_method_name  # single test
+```
+
+No build or lint commands — this is a pure Python project.
+
+## Architecture
+
+### Core: `scripts/execute.py`
+
+`StepExecutor` is the main class. `run()` orchestrates:
+
+1. `_checkout_branch()` — creates/switches to `feat-{phase-name}`
+2. `_load_guardrails()` — reads `CLAUDE.md` + all `docs/*.md` to inject into every step prompt
+3. `_execute_all_steps()` — loops over pending steps, calling `_execute_single_step()` for each
+4. `_finalize()` — marks phase complete, optionally pushes
+
+**Step execution loop** (`_execute_single_step`):
+- Builds a prompt: guardrails + completed-step summaries + the `stepN.md` file content
+- Calls `claude -p --dangerously-skip-permissions --output-format json`
+- Reads `phases/{phase-dir}/index.json` to check the step's updated status
+- On `completed`: commits and moves on
+- On `blocked`: exits 2 immediately (needs human intervention)
+- On `error`/`pending` (no update): retries up to `MAX_RETRIES=3`, passing the previous error back in the next prompt
+- Saves raw Claude output to `phases/{phase-dir}/stepN-output.json`
+
+**Two-phase commits**: code changes go in a `feat({phase}): step {N} — {name}` commit; metadata (index.json updates, output files) go in a separate `chore({phase}): step {N} output` commit.
+
+### Phase File Structure (generated at runtime)
+
+```
+phases/
+├── index.json                    # top-level status of all phases
+└── {phase-dir}/
+    ├── index.json                # per-phase step manifest
+    ├── step0.md                  # step prompt files (written by /harness)
+    ├── step1.md
+    ├── step0-output.json         # raw Claude output (written by execute.py)
+    └── step1-output.json
+```
+
+**`phases/{phase}/index.json` step lifecycle:**
+
+| status | set by | also writes |
+|--------|--------|-------------|
+| `pending` | initial / retry reset | — |
+| `completed` | Claude session | `summary` (one-line artifact description) |
+| `error` | Claude session / execute.py after retries | `error_message` |
+| `blocked` | Claude session | `blocked_reason` |
+
+`summary` from completed steps is accumulated and passed as context to subsequent steps.
+
+### Template Documents (`docs/`)
+
+`PRD.md`, `ARCHITECTURE.md`, `ADR.md`, `UI_GUIDE.md` are fill-in-the-blank templates for target projects. `execute.py` automatically loads all `docs/*.md` files as guardrails injected into every step prompt.
+
+### Slash Commands (`.claude/commands/`)
+
+- `/harness` — full workflow: read docs → discuss → design steps → create phase files → run
+- `/review` — checklist review against ARCHITECTURE.md, ADR.md, CLAUDE.md CRITICAL rules
+
+### Hooks (`.claude/settings.json`)
+
+- **Stop hook**: runs `npm run lint && npm run build && npm run test` after every Claude turn (for target projects that have npm)
+- **PreToolUse/Bash hook**: blocks `rm -rf`, `git push --force`, `git reset --hard`, `DROP TABLE`
+
+## Error Recovery
+
+- **error**: edit `phases/{phase}/index.json`, reset the step's `status` to `"pending"`, delete `error_message`, rerun execute.py
+- **blocked**: resolve the `blocked_reason` (e.g. set an API key), reset `status` to `"pending"`, delete `blocked_reason`, rerun
